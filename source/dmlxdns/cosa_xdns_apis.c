@@ -97,56 +97,66 @@ static int xdns_ip_equal(const char *a, const char *b)
     return 0 == strcasecmp(a, b);
 }
 
-/* 1 if 'dns' is a real XDNS override (not the LAN dnsmasq server). Checks
- * IPv4 via syscfg lan_ipaddr and IPv6 via sysevent lan_ipaddr_v6, using a
- * private sysevent connection (the shared sysevent_fd/sysEtoken belong to
- * the async notification thread and aren't safe to reuse here). If v6
- * lookup is unavailable (e.g. early boot), falls back to the last
- * persisted XDNS_GlobalRedirect value instead of assuming override. */
-static int xdns_default_is_override(const char *dns)
+#define XDNS_WAN_DNS_DM "Device.X_RDK_WanManager.CurrentActiveDNS"
+
+static int xdns_get_wan_dns(char *buf, size_t len)
 {
-    char lan_ip[64] = {0};
-    int fd;
-    token_t token;
-    int got_v6 = 0;
+    rbusHandle_t handle;
+    rbusValue_t value = NULL;
+    int ret = -1;
 
-    if (dns == NULL || dns[0] == '\0')
-        return 0;
-
-    if (syscfg_get(NULL, "lan_ipaddr", lan_ip, sizeof(lan_ip)) == 0 &&
-        lan_ip[0] != '\0' && xdns_ip_equal(dns, lan_ip))
+    buf[0] = '\0';
+    if (rbus_open(&handle, "XDNSWanDnsQuery") == RBUS_ERROR_SUCCESS)
     {
-        return 0;
-    }
-
-    if (strchr(dns, ':') == NULL)
-    {
-        return 1;  /* IPv4-shaped and didn't match lan_ipaddr above */
-    }
-
-    lan_ip[0] = '\0';
-    fd = sysevent_open("127.0.0.1", SE_SERVER_WELL_KNOWN_PORT, SE_VERSION, "xdns_override_check", &token);
-    if (fd >= 0)
-    {
-        got_v6 = (sysevent_get(fd, token, "lan_ipaddr_v6", lan_ip, sizeof(lan_ip)) == 0 && lan_ip[0] != '\0');
-        if (got_v6 && xdns_ip_equal(dns, lan_ip))
+        if (rbus_get(handle, XDNS_WAN_DNS_DM, &value) == RBUS_ERROR_SUCCESS)
         {
-            sysevent_close(fd, token);
-            return 0;
+            const char *str = rbusValue_GetString(value, NULL);
+            if (str != NULL)
+            {
+                snprintf(buf, len, "%s", str);
+            }
+            rbusValue_Release(value);
         }
-        sysevent_close(fd, token);
+        rbus_close(handle);
+        ret = 0;
     }
 
-    if (!got_v6)
+    return ret;
+}
+
+static int xdns_in_dns_list(const char *dns, const char *list)
+{
+    char copy[256];
+    char *save = NULL;
+    char *tok;
+
+    snprintf(copy, sizeof(copy), "%s", list);
+    for (tok = strtok_r(copy, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save))
     {
-        char last[8] = {0};
-        if (syscfg_get(NULL, "XDNS_GlobalRedirect", last, sizeof(last)) == 0 && strcmp(last, "0") == 0)
+        if (xdns_ip_equal(dns, tok))
         {
-            return 0;
+            return 1;
         }
     }
+    return 0;
+}
 
-    return 1;
+/* Return 0 if default DNS matches WAN DNS, 1 in other case */
+static int xdns_default_is_wandns(const xdns_default_dns_t *def)
+{
+    int ret = 1;
+
+    if (def->v4 != NULL && def->v4[0] != '\0' && def->v6 != NULL && def->v6[0] != '\0')
+    {
+        char wan_dns[256];
+
+        if(xdns_get_wan_dns(wan_dns, sizeof(wan_dns)) == 0)
+        {
+            ret = !(xdns_in_dns_list(def->v4, wan_dns) && xdns_in_dns_list(def->v6, wan_dns));
+        }
+    }
+
+    return ret;
 }
 
 /* Creates the staging ipset and returns its name in 'stage'. Returns 0 on success. */
@@ -170,16 +180,10 @@ int xdns_ipset_add_mac(const char *stage, const char *mac)
 }
 
 /* Moves 'stage' into XDNS_IPSET via an atomic swap and writes XDNS_GlobalRedirect.
- * Global redirect applies when 'rc' indicates a failure or the default entry
- * is an override. Returns 0 on success. */
+ * Returns 0 on success. */
 int xdns_ipset_stage_commit(const char *stage, const xdns_default_dns_t *def, int rc)
 {
-    int global_redirect = 0;
-
-    if (xdns_default_is_override(def->v4) || xdns_default_is_override(def->v6))
-    {
-        global_redirect = 1;
-    }
+    int global_redirect = xdns_default_is_wandns(def);
 
     if (rc == 0)
     {
@@ -1667,16 +1671,16 @@ CosaXDNSInitialize
         return ANSC_STATUS_FAILURE;
     }
 #endif //WAN_FAILOVER_SUPPORTED
-#ifndef UNIT_TEST_DOCKER_SUPPORT
-    // The set is lost on reboot and only xdns fills it.
-    xdns_sync_ipset_dm((ANSC_HANDLE)pMyObject);
-#endif
     ret = rbusEvent_Subscribe(handle, "Device.X_RDK_WanManager.CurrentActiveDNS", eventReceiveHandler, NULL, 0);
     if(ret != RBUS_ERROR_SUCCESS)
     {
         CcspTraceError(("XDNSEventConsumer: CurrentActiveDNS rbusEvent_Subscribe failed: %d\n", ret));
         return ANSC_STATUS_FAILURE;
     }
+#ifndef UNIT_TEST_DOCKER_SUPPORT
+    // The set is lost on reboot and only xdns fills it.
+    xdns_sync_ipset_dm((ANSC_HANDLE)pMyObject);
+#endif
     printf("#### XDNS - CosaXDNSInitialize done. return %ld", returnStatus);
 
     return returnStatus;
