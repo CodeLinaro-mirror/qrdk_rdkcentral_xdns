@@ -144,7 +144,7 @@ static int xdns_in_dns_list(const char *dns, const char *list)
 /* Return 0 if default DNS matches WAN DNS, 1 in other case */
 static int xdns_default_is_wandns(const xdns_default_dns_t *def)
 {
-    int ret = 0;
+    int ret = 1;
 
     if (def->v4 != NULL && def->v4[0] != '\0' && def->v6 != NULL && def->v6[0] != '\0')
     {
@@ -152,7 +152,7 @@ static int xdns_default_is_wandns(const xdns_default_dns_t *def)
 
         if(xdns_get_wan_dns(wan_dns, sizeof(wan_dns)) == 0)
         {
-            ret = !(xdns_in_dns_list(def->v4, wan_dns) || xdns_in_dns_list(def->v6, wan_dns));
+            ret = !(xdns_in_dns_list(def->v4, wan_dns) && xdns_in_dns_list(def->v6, wan_dns));
         }
     }
 
