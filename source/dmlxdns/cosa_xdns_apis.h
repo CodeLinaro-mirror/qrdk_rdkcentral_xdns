@@ -171,7 +171,8 @@ typedef struct
     const char *v6;
 } xdns_default_dns_t;
 
-int xdns_ipset_stage_commit(const char *stage, const xdns_default_dns_t *def, int rc);
+int xdns_ipset_stage_commit(const char *stage, int rc);
+int xdns_update_global_redirect(const xdns_default_dns_t *def);
 void RefreshResolvConfEntry();
 int SetXdnsConfig();
 int UnsetXdnsConfig();
