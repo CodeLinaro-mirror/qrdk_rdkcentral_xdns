@@ -118,6 +118,7 @@ BOOL isValidMacAddress
 /* Restarts the firewall only if XDNS is enabled and the global-vs-per-client decision flipped. */
 static void xdns_sync_firewall_client(void)
 {
+    PCOSA_DATAMODEL_XDNS pMyObject;
     char oldFlag[2] = {0};
     char newFlag[2] = {0};
     char enable[2] = {0};
@@ -127,8 +128,12 @@ static void xdns_sync_firewall_client(void)
         return;
     }
 
+    pMyObject = (PCOSA_DATAMODEL_XDNS)g_pCosaBEManager->hXdns;
+    xdns_default_dns_t def = { pMyObject->DefaultDeviceDnsIPv4, pMyObject->DefaultDeviceDnsIPv6 };
+
     syscfg_get(NULL, "XDNS_GlobalRedirect", oldFlag, sizeof(oldFlag));
     xdns_sync_ipset_dm(g_pCosaBEManager->hXdns);
+    xdns_update_global_redirect(&def);
     syscfg_get(NULL, "XDNS_GlobalRedirect", newFlag, sizeof(newFlag));
     syscfg_get(NULL, "X_RDKCENTRAL-COM_XDNS", enable, sizeof(enable));
     if (atoi(enable) && 0 != strcmp(oldFlag, newFlag))

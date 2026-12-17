@@ -97,31 +97,14 @@ static int xdns_ip_equal(const char *a, const char *b)
     return 0 == strcasecmp(a, b);
 }
 
-#define XDNS_WAN_DNS_DM "Device.X_RDK_WanManager.CurrentActiveDNS"
+static char g_wan_dns[256];
+static pthread_mutex_t g_wan_dns_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static int xdns_get_wan_dns(char *buf, size_t len)
+static void xdns_set_wan_dns(const char *dns)
 {
-    rbusHandle_t handle;
-    rbusValue_t value = NULL;
-    int ret = -1;
-
-    buf[0] = '\0';
-    if (rbus_open(&handle, "XDNSWanDnsQuery") == RBUS_ERROR_SUCCESS)
-    {
-        if (rbus_get(handle, XDNS_WAN_DNS_DM, &value) == RBUS_ERROR_SUCCESS)
-        {
-            const char *str = rbusValue_GetString(value, NULL);
-            if (str != NULL)
-            {
-                snprintf(buf, len, "%s", str);
-            }
-            rbusValue_Release(value);
-        }
-        rbus_close(handle);
-        ret = 0;
-    }
-
-    return ret;
+    pthread_mutex_lock(&g_wan_dns_mutex);
+    snprintf(g_wan_dns, sizeof(g_wan_dns), "%s", (dns != NULL) ? dns : "");
+    pthread_mutex_unlock(&g_wan_dns_mutex);
 }
 
 static int xdns_in_dns_list(const char *dns, const char *list)
@@ -138,6 +121,7 @@ static int xdns_in_dns_list(const char *dns, const char *list)
             return 1;
         }
     }
+    CcspTraceInfo(("%s: dns '%s' not found, copy '%s', list '%s'\n", __FUNCTION__, dns, copy, list));
     return 0;
 }
 
@@ -148,12 +132,13 @@ static int xdns_default_is_wandns(const xdns_default_dns_t *def)
 
     if (def->v4 != NULL && def->v4[0] != '\0' && def->v6 != NULL && def->v6[0] != '\0')
     {
-        char wan_dns[256];
+        char wan_dns[sizeof(g_wan_dns)];
 
-        if(xdns_get_wan_dns(wan_dns, sizeof(wan_dns)) == 0)
-        {
-            ret = !(xdns_in_dns_list(def->v4, wan_dns) && xdns_in_dns_list(def->v6, wan_dns));
-        }
+        pthread_mutex_lock(&g_wan_dns_mutex);
+        snprintf(wan_dns, sizeof(wan_dns), "%s", g_wan_dns);
+        pthread_mutex_unlock(&g_wan_dns_mutex);
+
+        ret = !(xdns_in_dns_list(def->v4, wan_dns) && xdns_in_dns_list(def->v6, wan_dns));
     }
 
     return ret;
@@ -179,12 +164,9 @@ int xdns_ipset_add_mac(const char *stage, const char *mac)
     return v_secure_system("ipset -! add %s %s", stage, mac);
 }
 
-/* Moves 'stage' into XDNS_IPSET via an atomic swap and writes XDNS_GlobalRedirect.
- * Returns 0 on success. */
-int xdns_ipset_stage_commit(const char *stage, const xdns_default_dns_t *def, int rc)
+/* Moves 'stage' into XDNS_IPSET via an atomic swap. Returns 0 on success. */
+int xdns_ipset_stage_commit(const char *stage, int rc)
 {
-    int global_redirect = xdns_default_is_wandns(def);
-
     if (rc == 0)
     {
         rc = v_secure_system("ipset -! create %s hash:mac", XDNS_IPSET);
@@ -195,23 +177,30 @@ int xdns_ipset_stage_commit(const char *stage, const xdns_default_dns_t *def, in
     }
     v_secure_system("ipset -! destroy %s", stage);
 
-    const char *newFlag = (rc != 0 || global_redirect) ? "1" : "0";
-    char curFlag[8] = {0};
-
-    if (syscfg_get(NULL, "XDNS_GlobalRedirect", curFlag, sizeof(curFlag)) != 0 || strcmp(curFlag, newFlag) != 0)
-    {
-        if (syscfg_set_commit(NULL, "XDNS_GlobalRedirect", newFlag) != 0)
-        {
-            CcspTraceError(("%s: syscfg_set_commit XDNS_GlobalRedirect failed\n", __FUNCTION__));
-            rc = -1;
-        }
-    }
-
     if (rc != 0)
     {
         CcspTraceError(("%s: failed to update ipset %s\n", __FUNCTION__, XDNS_IPSET));
     }
     return rc;
+}
+
+/* Writes XDNS_GlobalRedirect from the default DNS and the last CurrentActiveDNS.
+ * Returns 1 if the stored value changed, 0 otherwise. */
+int xdns_update_global_redirect(const xdns_default_dns_t *def)
+{
+    const char *newFlag = xdns_default_is_wandns(def) ? "1" : "0";
+    char curFlag[8] = {0};
+
+    if (syscfg_get(NULL, "XDNS_GlobalRedirect", curFlag, sizeof(curFlag)) == 0 && strcmp(curFlag, newFlag) == 0)
+    {
+        return 0;
+    }
+    if (syscfg_set_commit(NULL, "XDNS_GlobalRedirect", newFlag) != 0)
+    {
+        CcspTraceError(("%s: syscfg_set_commit XDNS_GlobalRedirect failed\n", __FUNCTION__));
+        return 0;
+    }
+    return 1;
 }
 
 /* Builds the ipset directly from the in-memory DM list via the staging primitives.
@@ -235,8 +224,8 @@ int xdns_sync_ipset_dm(ANSC_HANDLE hXdns)
         pSListEntry = AnscSListGetNextEntry(pSListEntry);
     }
 
-    xdns_default_dns_t def = { pMyObject->DefaultDeviceDnsIPv4, pMyObject->DefaultDeviceDnsIPv6 };
-    return xdns_ipset_stage_commit(stage, &def, rc);
+    rc = xdns_ipset_stage_commit(stage, rc);
+    return rc;
 }
 
 #ifndef UNIT_TEST_DOCKER_SUPPORT
@@ -291,7 +280,20 @@ STATIC void eventReceiveHandler(
         if((!ind) && (rc == EOK))
         {
             CcspTraceInfo(("XDNSEventConsumer : New value of CurrentActiveDNS is = %s\n",newValue));
+            xdns_set_wan_dns(newValue);
             RefreshResolvConfEntry();
+            if (g_pCosaBEManager != NULL && g_pCosaBEManager->hXdns != NULL)
+            {
+                PCOSA_DATAMODEL_XDNS pMyObject = (PCOSA_DATAMODEL_XDNS)g_pCosaBEManager->hXdns;
+                xdns_default_dns_t def = { pMyObject->DefaultDeviceDnsIPv4, pMyObject->DefaultDeviceDnsIPv6 };
+                char enable[2] = {0};
+
+                syscfg_get(NULL, "X_RDKCENTRAL-COM_XDNS", enable, sizeof(enable));
+                if (xdns_update_global_redirect(&def) && atoi(enable))
+                {
+                    commonSyseventSet("firewall-restart", "");
+                }
+            }
             return;
         }
     }
